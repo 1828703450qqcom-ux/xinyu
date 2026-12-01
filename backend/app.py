@@ -68,19 +68,26 @@ def serve_apk(filename):
     return send_from_directory(APK_DIR, filename)
 
 @app.route('/api/app/upload_apk', methods=['POST'])
+@admin_required
 @limiter.limit("2 per minute")
 def upload_apk():
     if 'file' not in request.files:
         return jsonify({'error': '没有文件'}), 400
     f = request.files['file']
+    if not f.filename or not f.filename.lower().endswith('.apk'):
+        return jsonify({'error': '仅支持上传 .apk 文件'}), 400
     version_code = request.form.get('version_code', '1')
+    try:
+        version_code_int = int(version_code)
+    except (TypeError, ValueError):
+        return jsonify({'error': '无效的版本号'}), 400
     version_name = request.form.get('version_name', '1.0')
     changelog = request.form.get('changelog', '')
     filename = 'xinyu.apk'
     f.save(os.path.join(APK_DIR, filename))
     # 更新版本信息
     info = {
-        "version_code": int(version_code),
+        "version_code": version_code_int,
         "version_name": version_name,
         "changelog": changelog,
         "apk_name": filename,
@@ -1924,6 +1931,7 @@ def get_helplines():
 
 # 获取所有学生
 @app.route('/api/students', methods=['GET'])
+@admin_required
 def get_students():
     search = request.args.get('search', '')
     conn = get_db()
@@ -1939,6 +1947,7 @@ def get_students():
 
 # 获取单个学生
 @app.route('/api/students/<int:id>', methods=['GET'])
+@admin_required
 def get_student(id):
     conn = get_db()
     student = conn.execute('SELECT * FROM students WHERE id = ?', (id,)).fetchone()
@@ -1949,8 +1958,11 @@ def get_student(id):
 
 # 添加学生
 @app.route('/api/students', methods=['POST'])
+@admin_required
 def add_student():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
+    if not data.get('student_id') or not data.get('name'):
+        return jsonify({"error": "学号和姓名不能为空"}), 400
     conn = get_db()
     try:
         conn.execute(
@@ -1970,8 +1982,9 @@ def add_student():
 
 # 修改学生
 @app.route('/api/students/<int:id>', methods=['PUT'])
+@admin_required
 def update_student(id):
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     conn = get_db()
     student = conn.execute('SELECT * FROM students WHERE id = ?', (id,)).fetchone()
     if not student:
@@ -1998,6 +2011,7 @@ def update_student(id):
 
 # 删除学生
 @app.route('/api/students/<int:id>', methods=['DELETE'])
+@admin_required
 def delete_student(id):
     conn = get_db()
     student = conn.execute('SELECT * FROM students WHERE id = ?', (id,)).fetchone()
@@ -2011,6 +2025,7 @@ def delete_student(id):
 
 # 学生统计
 @app.route('/api/students/stats')
+@admin_required
 def student_stats():
     conn = get_db()
     total = conn.execute('SELECT COUNT(*) as c FROM students').fetchone()['c']
@@ -2029,6 +2044,7 @@ def student_stats():
 
 # 获取所有表信息
 @app.route('/api/db/tables')
+@admin_required
 def get_tables():
     conn = get_db()
     tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
@@ -2047,6 +2063,7 @@ def get_tables():
 
 # 获取表数据
 @app.route('/api/db/table/<table_name>')
+@admin_required
 def get_table_data(table_name):
     # 安全校验
     conn = get_db()
@@ -2055,8 +2072,8 @@ def get_table_data(table_name):
         conn.close()
         return jsonify({"error": "无效的表名"}), 400
 
-    page = int(request.args.get('page', 1))
-    per_page = int(request.args.get('per_page', 20))
+    page = max(1, int(request.args.get('page', 1)))
+    per_page = min(max(1, int(request.args.get('per_page', 20))), 500)
     offset = (page - 1) * per_page
 
     total = conn.execute(f'SELECT COUNT(*) as c FROM {table_name}').fetchone()['c']
@@ -2076,6 +2093,7 @@ def get_table_data(table_name):
 
 # 删除记录
 @app.route('/api/db/table/<table_name>/<int:row_id>', methods=['DELETE'])
+@admin_required
 def delete_row(table_name, row_id):
     conn = get_db()
     valid_tables = [t['name'] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
@@ -2090,6 +2108,7 @@ def delete_row(table_name, row_id):
 
 # 清空表
 @app.route('/api/db/table/<table_name>', methods=['DELETE'])
+@admin_required
 def clear_table(table_name):
     conn = get_db()
     valid_tables = [t['name'] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
@@ -2104,25 +2123,42 @@ def clear_table(table_name):
 
 # 执行自定义SQL查询（只允许SELECT）
 @app.route('/api/db/query', methods=['POST'])
+@admin_required
 def execute_query():
-    data = request.get_json()
-    sql = data.get('sql', '').strip()
+    from pathlib import Path
 
-    # 安全校验：只允许SELECT
-    if not sql.upper().startswith('SELECT'):
-        return jsonify({"error": "只允许执行SELECT查询"}), 400
+    data = request.get_json(silent=True) or {}
+    sql = (data.get('sql') or '').strip()
+    trimmed = sql[:-1].strip() if sql.endswith(';') else sql
+
+    # 安全校验：只允许单条 SELECT 查询
+    if not trimmed or ';' in trimmed or not trimmed.upper().startswith('SELECT'):
+        return jsonify({"error": "只允许执行单条SELECT查询"}), 400
 
     # 禁止危险操作
-    dangerous = ['DROP', 'DELETE', 'UPDATE', 'INSERT', 'ALTER', 'CREATE', 'TRUNCATE']
+    dangerous = ['DROP', 'DELETE', 'UPDATE', 'INSERT', 'ALTER', 'CREATE', 'TRUNCATE', 'ATTACH', 'DETACH', 'PRAGMA']
+    upper_sql = trimmed.upper()
     for word in dangerous:
-        if word in sql.upper():
+        if word in upper_sql:
             return jsonify({"error": f"禁止执行{word}操作"}), 400
 
+    def _readonly_authorizer(action, _arg1, _arg2, _dbname, _source):
+        allowed_actions = {
+            sqlite3.SQLITE_SELECT,
+            sqlite3.SQLITE_READ,
+            sqlite3.SQLITE_FUNCTION,
+        }
+        return sqlite3.SQLITE_OK if action in allowed_actions else sqlite3.SQLITE_DENY
+
+    conn = None
     try:
-        conn = get_db()
-        result = conn.execute(sql).fetchall()
-        columns = conn.execute(sql).description
-        conn.close()
+        ro_uri = Path(DB_PATH).resolve().as_uri() + '?mode=ro'
+        conn = sqlite3.connect(ro_uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.set_authorizer(_readonly_authorizer)
+        cursor = conn.execute(trimmed)
+        result = cursor.fetchall()
+        columns = cursor.description
 
         return jsonify({
             'columns': [c[0] for c in columns] if columns else [],
@@ -2131,9 +2167,13 @@ def execute_query():
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 400
+    finally:
+        if conn is not None:
+            conn.close()
 
 # 数据库统计信息
 @app.route('/api/db/stats')
+@admin_required
 def db_stats():
     conn = get_db()
     tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
